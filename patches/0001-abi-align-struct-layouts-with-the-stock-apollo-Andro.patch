@@ -1,0 +1,685 @@
+From ff7ef76df14af46aadbdbd9823ff2081d60a04d1 Mon Sep 17 00:00:00 2001
+From: Kiro Agent <244629292+kiro-agent@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:21:46 +0000
+Subject: [PATCH] abi: align struct layouts with the stock apollo Android R
+ kernel
+
+The stock kernel (4.19.113-perf-g7baaea80f0e6) was built from a Xiaomi
+tree that has private fields which the cmi-r-oss release strips. With
+CONFIG_MODVERSIONS=y that changes module_layout and ~8000 other exported
+symbol CRCs, so none of the stock vendor modules can be loaded.
+
+Layouts were recovered by disassembling the stock Image (field offsets
+used by the same functions in both kernels, kmem_cache/kzalloc sizes,
+the stock-only Xiaomi functions that touch the new fields). Definitions
+come from later Xiaomi sm8250 releases and were confirmed by the CRCs:
+module_layout and 12346 of 12416 exported symbols now match the stock
+kernel exactly.
+
+- struct ravg: u64 proc_load after the per-cpu window pointers
+  (as elish-r-oss)
+- struct task_struct, struct user_struct: struct package_runtime_info pkg
+  (CONFIG_PACKAGE_RUNTIME_INFO, depends on CONFIG_MIHW; definition is the
+  munch-s-oss one without edt, front/back_runtime and millet_freeze_flag,
+  280 bytes, matches init_task_runtime_info()/migt_monitor_init())
+- struct task_delay_info: binder_* and mem_sp_* (elish-r-oss)
+- struct input_dev: touch_events pointer under CONFIG_LAST_TOUCH_EVENTS,
+  plus the touch event types (psyche-r-oss)
+- struct devfreq: flag, ea_private (munch-s-oss)
+- struct mhi_controller: need_force_m3, force_m3_done (elish-r-oss)
+- signal.c (millet.h), input.c (rtc.h), page_alloc.c (delayacct.h),
+  kobject_uevent.c (proc_fs.h, rtc.h): same includes as the stock tree;
+  they only change which types genksyms sees, not any layout
+
+The new fields are zero-initialised and not used by any code here.
+---
+ drivers/input/input.c       |   1 +
+ include/linux/delayacct.h   |   8 ++
+ include/linux/devfreq.h     |   2 +
+ include/linux/input.h       |  27 ++++++
+ include/linux/mhi.h         |   2 +
+ include/linux/millet.h      |  69 +++++++++++++++
+ include/linux/pkg_stat.h    | 156 +++++++++++++++++++++++++++++++++
+ include/linux/sched.h       |   5 ++
+ include/linux/sched/user.h  |   5 ++
+ include/uapi/linux/millet.h | 168 ++++++++++++++++++++++++++++++++++++
+ init/Kconfig                |  14 +++
+ kernel/signal.c             |   1 +
+ lib/kobject_uevent.c        |   2 +
+ mm/page_alloc.c             |   1 +
+ 14 files changed, 461 insertions(+)
+ create mode 100644 include/linux/millet.h
+ create mode 100644 include/linux/pkg_stat.h
+ create mode 100644 include/uapi/linux/millet.h
+
+diff --git a/drivers/input/input.c b/drivers/input/input.c
+index 45306f9ef..44fd47411 100755
+--- a/drivers/input/input.c
++++ b/drivers/input/input.c
+@@ -13,6 +13,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_BASENAME ": " fmt
+ 
++#include <linux/rtc.h>
+ #include <linux/init.h>
+ #include <linux/types.h>
+ #include <linux/idr.h>
+diff --git a/include/linux/delayacct.h b/include/linux/delayacct.h
+index 577d1b25f..84f09f4b2 100644
+--- a/include/linux/delayacct.h
++++ b/include/linux/delayacct.h
+@@ -63,6 +63,14 @@ struct task_delay_info {
+ 
+ 	u32 freepages_count;	/* total count of memory reclaim */
+ 	u32 thrashing_count;	/* total count of thrash waits */
++
++	u64 binder_start;
++	u64 binder_delay;   /* wait for binder transaction */
++	u32 binder_count;   /* total count of the number of binder transact */
++
++
++	u64 mem_sp_start;
++	u64 mem_sp_delay;	/* wait for memory alloc */
+ };
+ #endif
+ 
+diff --git a/include/linux/devfreq.h b/include/linux/devfreq.h
+index 4457ef11e..8433820bc 100644
+--- a/include/linux/devfreq.h
++++ b/include/linux/devfreq.h
+@@ -174,6 +174,8 @@ struct devfreq {
+ 	unsigned int *trans_table;
+ 	unsigned long *time_in_state;
+ 	unsigned long last_stat_updated;
++	unsigned long flag;
++	void *ea_private;
+ 	struct srcu_notifier_head transition_notifier_list;
+ 	bool dev_suspended;
+ };
+diff --git a/include/linux/input.h b/include/linux/input.h
+index 5f540064a..7d4d74e05 100755
+--- a/include/linux/input.h
++++ b/include/linux/input.h
+@@ -37,6 +37,30 @@ struct input_value {
+ 	__s32 value;
+ };
+ 
++#ifdef CONFIG_LAST_TOUCH_EVENTS
++#define TOUCH_EVENT_MAX 512
++#define TOUCH_MAX_FINGER 10
++enum {
++	TOUCH_IS_INIT	=	0,
++	TOUCH_IS_PRESSED,
++	TOUCH_IS_RELEASED,
++};
++
++struct tp_touch_event {
++	struct timespec touch_time_stamp;
++	u32 touch_state;
++	__s32 finger_num;
++};
++
++struct touch_event_info {
++	u32 touch_event_num;
++	u32 touch_slot;
++	u32 finger_bitmap;
++	bool touch_is_pressed;
++	struct tp_touch_event touch_event_buf[TOUCH_EVENT_MAX];
++};
++#endif
++
+ enum input_clock_type {
+ 	INPUT_CLK_REAL = 0,
+ 	INPUT_CLK_MONO,
+@@ -198,6 +222,9 @@ struct input_dev {
+ 
+ 	bool devres_managed;
+ 
++#ifdef CONFIG_LAST_TOUCH_EVENTS
++	struct touch_event_info *touch_events;
++#endif
+ 	ktime_t timestamp[INPUT_CLK_MAX];
+ };
+ #define to_input_dev(d) container_of(d, struct input_dev, dev)
+diff --git a/include/linux/mhi.h b/include/linux/mhi.h
+index ac527e91b..72842b582 100644
+--- a/include/linux/mhi.h
++++ b/include/linux/mhi.h
+@@ -408,6 +408,8 @@ struct mhi_controller {
+ 	/* controller specific data */
+ 	const char *name;
+ 	bool power_down;
++	bool need_force_m3;
++	bool force_m3_done;
+ 	bool initiate_mhi_reset;
+ 	void *priv_data;
+ 	void *log_buf;
+diff --git a/include/linux/millet.h b/include/linux/millet.h
+new file mode 100644
+index 000000000..87ee3a5f9
+--- /dev/null
++++ b/include/linux/millet.h
+@@ -0,0 +1,69 @@
++#ifndef MILLET_H
++#define MILLET_H
++
++#include <linux/freezer.h>
++#include <net/sock.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <uapi/linux/millet.h>
++
++#define RET_OK 0
++#define RET_ERR -1
++#define WARN_AHEAD_MSGS		3
++#define RESERVE_ORDER		17
++#define WARN_AHEAD_SPACE	(1 << RESERVE_ORDER)
++
++struct millet_sock;
++typedef void (*recv_hook)(void *data, unsigned int len);
++typedef int (*send_hook)(struct task_struct *tsk,
++		struct millet_data *data, struct millet_sock *sk);
++typedef void (*init_hook)(struct millet_sock *sk);
++
++struct millet_sock {
++	atomic_t has_init;
++	struct sock *sock;
++
++	struct mod_info {
++		int id;
++		enum MILLET_TYPE monitor;
++		atomic_t port;
++		recv_hook recv_from;
++		send_hook send_to;
++		init_hook init;
++		spinlock_t lock;
++		struct {
++			u64 send_suc;
++			u64 send_fail;
++			u64 runtime;
++		} stat;
++		char name[NAME_MAXLEN];
++		void *priv;
++	} mod[MILLET_TYPES_NUM];
++};
++
++#ifdef CONFIG_MILLET
++int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *t,
++		struct millet_data *data);
++int millet_sendto_user(struct task_struct *tsk,
++		struct millet_data *data, struct millet_sock *sk);
++int register_millet_hook(int type, recv_hook recv_from, send_hook send_to,
++		init_hook init);
++int unregister_millet_hook(int type);
++extern int frozen_uid_min;
++extern unsigned long binder_warn_ahead_space;
++#else
++static int frozen_uid_min = 10000;
++static unsigned long binder_warn_ahead_space = WARN_AHEAD_SPACE;
++static inline int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *t,
++		struct millet_data *data) { return 0; }
++static inline int millet_sendto_user(struct task_struct *tsk,
++		struct millet_data *data, struct millet_sock *sk) { return 0; }
++static inline int register_millet_hook(int type, recv_hook recv_from,
++		send_hook send_to, init_hook init) { return 0; }
++static inline int unregister_millet_hook(int type) { return 0; }
++#endif
++static inline int frozen_task_group(struct task_struct *task)
++{
++	return (freezing(task) || frozen(task));
++}
++#endif
+diff --git a/include/linux/pkg_stat.h b/include/linux/pkg_stat.h
+new file mode 100644
+index 000000000..51aca31b9
+--- /dev/null
++++ b/include/linux/pkg_stat.h
+@@ -0,0 +1,156 @@
++#ifndef _LINUX_PKG_STAT_H
++#define _LINUX_PKG_STAT_H
++
++#define HISTORY_ITMES		 4
++#define HISTORY_WINDOWS          (HISTORY_ITMES + 2)
++#define NUM_MIGT_BUCKETS         10
++#define USER_PKG_MIN_UID         10000
++
++enum cluster_type {
++	LITTLE_CLUSTER = 0,
++	MID_CLUSTER,
++	BIG_CLUSTER,
++	CLUSTER_TYPES,
++};
++#define MAX_CLUSTER		CLUSTER_TYPES
++#define BIT_MAP_SIZE 200000
++
++enum PKG_STATUS_TYPE {
++	NO_STATUS,
++	FRONT,
++	BACK,
++	PKG_STATUS_NUM,
++};
++
++enum CLUSTER_AFFINITY
++{
++	CAFFINITY_LITTLE_LIST = 1,
++	CAFFINITY_MID_LIST,
++	CAFFINITY_BIG_LIST,
++	CLUSTER_AFFINITY_TYPES,
++};
++
++enum RENDER_TYPE {
++	RENDER_QUEUE_THREAD,
++	RENDER_DEQUEUE_THREAD,
++	RENDER_TYPES
++};
++
++enum MIGT_TASK_TYPE {
++	MIGT_NORMAL_TASK,
++	GAME_NORMAL_TASK,
++	GAME_IP_TASK,
++	GAME_VIP_TASK,
++	GAME_QRENDER_TASK,
++	GAME_DQRENDER_TASK,
++	GAME_SUPER_TASK,
++	MIGT_MINOR_TASK,
++	MI_VIP_TASK,
++	GAME_TASK_LEVELS
++};
++
++#define MASK_MI_VTASK	(1 << MI_VIP_TASK)
++#define MASK_STASK	(1 << GAME_SUPER_TASK)
++#define MASK_RTASK	((1 << GAME_QRENDER_TASK) | (1 << GAME_DQRENDER_TASK))
++#define MASK_VTASK	(MASK_STASK | MASK_RTASK | (1 << GAME_VIP_TASK))
++#define MASK_ITASK	(MASK_VTASK | (1 << GAME_IP_TASK))
++#define MASK_GTASK	(MASK_ITASK | (1 << GAME_NORMAL_TASK))
++#define MASK_CLE_GTASK	(~MASK_GTASK)
++#define MINOR_TASK	(1 << MIGT_MINOR_TASK)
++
++#define PKG_TASK_BUSY		1
++
++#ifdef CONFIG_PACKAGE_RUNTIME_INFO
++struct package_runtime_info {
++	rwlock_t lock;
++	struct list_head list;
++	u64 sup_cluster_runtime[HISTORY_WINDOWS];
++	u64 big_cluster_runtime[HISTORY_WINDOWS];
++	u64 little_cluster_runtime[HISTORY_WINDOWS];
++	struct {
++		cpumask_t cpus_allowed;
++		u32 migt_count;
++		enum MIGT_TASK_TYPE flag;
++		u32 wake_render;
++		unsigned long boost_end;
++		u64 run_times;
++		u64 prev_sum;
++		u32 max_exec;
++		u64 fps_exec;
++		u64 fps_mexec;
++#ifdef VTASK_BOOST_DEBUG
++		u32 boostat[NUM_MIGT_BUCKETS];
++#endif
++		u32 bucket[NUM_MIGT_BUCKETS];
++	} migt;
++};
++
++static inline bool user_pkg(int uid)
++{
++	return uid > USER_PKG_MIN_UID;
++}
++
++void migt_monitor_init(struct task_struct *p);
++void migt_hook(struct task_struct *tsk, u64 delta, int cpu);
++bool pkg_enable(void);
++void update_pkg_load(struct task_struct *tsk, int cpu, int flag,
++		u64 wallclock, u64 delta);
++void package_runtime_monitor(u64 now);
++void init_task_runtime_info(struct task_struct *tsk);
++void init_package_runtime_info(struct user_struct *user);
++int get_cur_render_uid(void);
++int game_task(struct task_struct *tsk);
++int game_ip_task(struct task_struct *tsk);
++int game_vip_task(struct task_struct *tsk);
++int game_super_task(struct task_struct *tsk);
++int minor_window_task(struct task_struct *tsk);
++int is_render_thread(struct task_struct *tsk);
++void reset_render_info(enum RENDER_TYPE type);
++void update_render_info(struct task_struct *tsk, enum RENDER_TYPE type);
++void game_load_update(struct task_struct *tsk, u64 delta, int cpu);
++void game_load_history_update(u64 tick);
++void game_load_reset(void);
++u64 get_scale_exec_time(u64 delta, int cpu);
++void update_freq_limit(u64 target_ns);
++int migt_enable(void);
++int glk_enable(void);
++enum CLUSTER_AFFINITY mi_uid_type(int uid);
++void glk_maxfreq_break(bool val);
++void glk_minfreq_break(bool val);
++void glk_force_maxfreq_break(bool val);
++bool get_minor_window_cpumask(struct task_struct *p, cpumask_t *mask);
++int fas_power_bias(struct task_struct *tsk);
++#else
++static inline void migt_hook(struct task_struct *tsk, u64 delta, int cpu) {}
++static inline void migt_monitor_init(struct task_struct *p) {}
++static inline bool pkg_enable(void) { return false; }
++static inline void update_pkg_load(struct task_struct *tsk, int cpu, int flag,
++		u64 wallclock, u64 delta) {}
++static inline void package_runtime_monitor(u64 now) {}
++static inline void init_task_runtime_info(struct task_struct *tsk) {}
++static inline void init_package_runtime_info(struct user_struct *user) {}
++static inline int get_cur_render_uid(void) {return -1;}
++static inline int game_task(struct task_struct *tsk) {return 0; }
++static inline int game_ip_task(struct task_struct *tsk) {return 0; }
++static inline int game_vip_task(struct task_struct *tsk) {return 0; }
++static inline int game_super_task(struct task_struct *tsk) {return 0; }
++static inline int minor_window_task(struct task_struct *tsk) {return 0; }
++static inline void game_load_update(struct task_struct *tsk, u64 delta, int cpu) {}
++static inline void game_load_history_update(u64 tick) {}
++static inline void game_load_reset(void) {}
++static inline u64 update_freq_limit(u64 ts) {return 0; }
++static inline int is_render_thread(struct task_struct *tsk) {return false; }
++static inline void reset_render_info(enum RENDER_TYPE type) {}
++static inline void update_render_info(struct task_struct *tsk, enum RENDER_TYPE type) {}
++static inline int migt_enable(void) {return 0; }
++static inline int glk_enable(void) {return 0; }
++enum CLUSTER_AFFINITY mi_uid_type(int uid) {return 0; }
++static inline int fas_power_bias(struct task_struct *tsk) {return 0; }
++static inline void glk_maxfreq_break(bool val) {}
++static inline void glk_minfreq_break(bool val) {}
++static inline void glk_force_maxfreq_break(bool val) {}
++static inline bool get_minor_window_cpumask(struct task_struct *p, cpumask_t *mask) {return 0; }
++#endif
++u64 sched_ktime_clock(void);
++#endif /*_LINUX_PKG_STAT_H*/
++
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index c3fe7e7db..d98d1b258 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -28,6 +28,7 @@
+ #include <linux/mm_types_task.h>
+ #include <linux/task_io_accounting.h>
+ #include <linux/rseq.h>
++#include <linux/pkg_stat.h>
+ 
+ /* task_struct member predeclarations (sorted alphabetically): */
+ struct audit_context;
+@@ -631,6 +632,7 @@ struct ravg {
+ 	u32 coloc_demand;
+ 	u32 sum_history[RAVG_HIST_SIZE_MAX];
+ 	u32 *curr_window_cpu, *prev_window_cpu;
++	u64 proc_load;
+ 	u32 curr_window, prev_window;
+ 	u32 pred_demand;
+ 	u8 busy_buckets[NUM_BUSY_BUCKETS];
+@@ -1486,6 +1488,9 @@ struct task_struct {
+ 	void *kperfevents;
+ #endif
+ 
++#ifdef CONFIG_PACKAGE_RUNTIME_INFO
++struct package_runtime_info pkg;
++#endif
+ 	/*
+ 	 * New fields for task_struct should be added above here, so that
+ 	 * they are included in the randomized portion of task_struct.
+diff --git a/include/linux/sched/user.h b/include/linux/sched/user.h
+index 39ad98c09..63b0c2d8b 100644
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -6,6 +6,7 @@
+ #include <linux/atomic.h>
+ #include <linux/refcount.h>
+ #include <linux/ratelimit.h>
++#include <linux/pkg_stat.h>
+ 
+ struct key;
+ 
+@@ -39,6 +40,10 @@ struct user_struct {
+ 	struct hlist_node uidhash_node;
+ 	kuid_t uid;
+ 
++#ifdef CONFIG_PACKAGE_RUNTIME_INFO
++	struct package_runtime_info pkg;
++#endif
++
+ #if defined(CONFIG_PERF_EVENTS) || defined(CONFIG_BPF_SYSCALL) || \
+     defined(CONFIG_NET)
+ 	atomic_long_t locked_vm;
+diff --git a/include/uapi/linux/millet.h b/include/uapi/linux/millet.h
+new file mode 100644
+index 000000000..faceabaee
+--- /dev/null
++++ b/include/uapi/linux/millet.h
+@@ -0,0 +1,168 @@
++#ifndef UAPI_MILLET_H
++#define UAPI_MILLET_H
++
++#ifndef NETLINK_MILLET
++#define NETLINK_MILLET		29
++#endif
++
++#define MILLET_KERNEL_ID	0x12341234
++#define MILLET_USER_ID		0xabcddcba
++#define UID_MIN_VALUE		10000
++#define NAME_MAXLEN		32
++#define EXT_LEN			6
++
++enum MILLET_VERSION {
++	VERSION_1_0 = 1,
++	VERSION_2_0,
++};
++
++enum SIG_STAT {
++	KILLED_BY_PRO,
++	KILLED_BY_LMK,
++};
++
++enum MSG_TYPE {
++	O_MSG,
++	LOOPBACK_MSG,
++	MSG_TO_USER,
++	MSG_TO_KERN,
++	MSG_END,
++};
++
++#define MSG_VALID(x) ((x > O_MSG) && (x < MSG_END))
++
++enum MILLET_TYPE {
++	O_TYPE,
++	SIG_TYPE,
++	BINDER_TYPE,
++	BINDER_ST_TYPE,
++	MEM_TYPE,
++	PKG_TYPE,
++	HANDSHK_TYPE,
++	MILLET_TYPES_NUM,
++};
++
++#define TYPE_VALID(x) ((x > O_TYPE) && (x < MILLET_TYPES_NUM))
++static const char *NAME_ARRAY[NAME_MAXLEN] = {
++	"NULL",
++	"SIG",
++	"BINDER",
++	"BINDER_STAT",
++	"MEM",
++	"PKG",
++	"HANDSHK",
++	"invalid",
++};
++
++enum BINDER_STAT {
++	BINDER_IN_IDLE,
++	BINDER_IN_BUSY,
++	BINDER_THREAD_IN_BUSY,
++	BINDER_PROC_IN_BUSY,
++	BINDER_IN_TRANSACTION,
++	BINDER_ST_NUM,
++};
++
++enum BINDER_EXTRA_MSG {
++	BINDER_BUFF_WARN,
++	BINDER_REPLY,
++	BINDER_TRANS,
++	BINDER_THREAD_HAS_WORK,
++};
++
++enum PKG_CMD {
++	CMD_NOP,
++	ADD_UID,
++	DEL_UID,
++	CLEAR_ALL_UID,
++	CMD_END,
++};
++
++struct time_stamp {
++	unsigned long long sec;
++	long nsec;
++};
++
++struct millet_data {
++	enum MILLET_TYPE owner;
++	enum MILLET_TYPE monitor;
++	enum MSG_TYPE msg_type;
++	unsigned long src_port;
++	unsigned long dst_port;
++	int uid;
++	struct time_stamp tm;
++	unsigned long pri[EXT_LEN];
++	union {
++		union {
++			struct sig_s {
++				void *caller_task;
++				void *killed_task;
++				int killed_pid;
++				enum SIG_STAT reason;
++			} sig;
++
++			union {
++				struct stat_s {
++					void *task;
++					int pid;
++					int tid;
++					enum BINDER_STAT reason;
++				} stat;
++				struct trans_s {
++					void *src_task;
++					void *dst_task;
++					int caller_uid;
++					int caller_pid;
++					int caller_tid;
++					int dst_pid;
++					bool tf_oneway;
++					unsigned int	code;
++				} trans;
++			} binder;
++
++			struct pkg_s {
++				int pkg_owner;
++				int owner_pid;
++			} pkg;
++
++			struct mem_s {
++			} mem;
++
++			struct game_s {
++			} game;
++
++		} k_priv;
++
++		union {
++			unsigned long data;
++		} comm;
++	} mod;
++
++};
++
++struct millet_userconf{
++	enum MILLET_TYPE owner;
++	enum MSG_TYPE msg_type;
++	unsigned long src_port;
++	unsigned long dst_port;
++	unsigned long pri[EXT_LEN];
++	union {
++		union {
++			unsigned long data;
++		} comm;
++
++		union {
++			struct pkg_user {
++				enum PKG_CMD cmd;
++				int uid;
++			} pkg;
++
++			struct binder_st_user {
++				int uid;
++			} binder_st;
++		} u_priv;
++	} mod;
++
++
++};
++#endif
+diff --git a/init/Kconfig b/init/Kconfig
+index 051717c83..296a4b29c 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -95,6 +95,20 @@ config LOCALVERSION
+ 	  object and source tree, in that order.  Your total string can
+ 	  be a maximum of 64 characters.
+ 
++config MIHW
++	bool "MI driver"
++	default n
++	help
++	  Mi driver code
++
++config PACKAGE_RUNTIME_INFO
++	bool "stat:package runtime info on cluster"
++	default n
++	depends on MIHW
++	help
++	  This option can show package runtime info in sup/big/little core.
++
++
+ config LOCALVERSION_AUTO
+ 	bool "Automatically append version information to the version string"
+ 	default y
+diff --git a/kernel/signal.c b/kernel/signal.c
+index 32e00e894..fb39e1497 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -33,6 +33,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/tracehook.h>
+ #include <linux/capability.h>
++#include <linux/millet.h>
+ #include <linux/freezer.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/nsproxy.h>
+diff --git a/lib/kobject_uevent.c b/lib/kobject_uevent.c
+index 829660d56..96857ca5c 100644
+--- a/lib/kobject_uevent.c
++++ b/lib/kobject_uevent.c
+@@ -13,6 +13,8 @@
+  *	Arjan van de Ven	<arjanv@redhat.com>
+  *	Greg Kroah-Hartman	<greg@kroah.com>
+  */
++#include <linux/proc_fs.h>
++#include <linux/rtc.h>
+ 
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 1e533bd4b..419ef161a 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -52,6 +52,7 @@
+ #include <linux/debugobjects.h>
+ #include <linux/kmemleak.h>
+ #include <linux/compaction.h>
++#include <linux/delayacct.h>
+ #include <trace/events/kmem.h>
+ #include <trace/events/oom.h>
+ #include <linux/prefetch.h>
+-- 
+2.50.1
+

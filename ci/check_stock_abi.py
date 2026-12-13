@@ -27,7 +27,10 @@ report_path = sys.argv[3] if len(sys.argv) > 3 else "abi_report.txt"
 KEY_SYMBOLS = ["module_layout", "printk", "__stack_chk_fail", "kfree",
                "__kmalloc", "kmem_cache_alloc", "kmalloc_caches",
                "platform_driver_unregister", "__platform_driver_register",
-               "of_find_property", "mutex_lock", "_dev_err"]
+               "of_find_property", "mutex_lock", "_dev_err",
+               "wake_up_process", "sched_setscheduler", "__alloc_pages_nodemask",
+               "input_register_device", "kobject_uevent_env",
+               "power_supply_get_property", "backlight_device_register"]
 SHOW = 150
 
 print("===== STOCK KERNEL ABI CHECK =====")

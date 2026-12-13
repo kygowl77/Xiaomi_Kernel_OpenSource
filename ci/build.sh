@@ -78,16 +78,25 @@ MAKE_ARGS=(
 log "===== DEFCONFIG ($DEFCONFIG) ====="
 make "${MAKE_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee -a "$LOG"
 
-# Two options are on in the stock kernel but not in apollo_user_defconfig:
-#   ZRAM_WRITEBACK      zram backing device (MIUI memory extension)
-#   LAST_TOUCH_EVENTS   Kconfig entry only, no code uses it
-# The other stock-only options (MIGT, MILLET, MIHW, RTMM, ...) are Xiaomi
+# Options that are on in the stock kernel but not in apollo_user_defconfig:
+#   ZRAM_WRITEBACK        zram backing device (MIUI memory extension)
+#   LAST_TOUCH_EVENTS     adds input_dev.touch_events (stock layout)
+#   MIHW,
+#   PACKAGE_RUNTIME_INFO  add task_struct.pkg / user_struct.pkg (stock
+#                         layout); the Kconfig entries come from
+#                         patches/0001, no code uses the fields here
+# The other stock-only options (MIGT, MILLET, RTMM, ...) are Xiaomi
 # drivers that are not part of the open source release.
+STOCK_OPTS="ZRAM_WRITEBACK LAST_TOUCH_EVENTS MIHW PACKAGE_RUNTIME_INFO"
 log "===== ALIGN CONFIG WITH STOCK ====="
-scripts/config --file "$OUT_DIR/.config" -e ZRAM_WRITEBACK -e LAST_TOUCH_EVENTS
+# shellcheck disable=SC2046
+scripts/config --file "$OUT_DIR/.config" $(printf -- '-e %s ' $STOCK_OPTS)
 make "${MAKE_ARGS[@]}" olddefconfig 2>&1 | tee -a "$LOG"
-for opt in ZRAM_WRITEBACK LAST_TOUCH_EVENTS; do
-  grep -q "^CONFIG_$opt=y" "$OUT_DIR/.config" || { log "CONFIG_$opt did not stick"; exit 1; }
+for opt in $STOCK_OPTS; do
+  grep -q "^CONFIG_$opt=y" "$OUT_DIR/.config" || {
+    log "CONFIG_$opt did not stick (MIHW/PACKAGE_RUNTIME_INFO need patches/*.patch applied first)"
+    exit 1
+  }
 done
 
 log "===== BUILD (make -j$JOBS) ====="
