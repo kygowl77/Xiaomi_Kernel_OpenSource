@@ -8,11 +8,11 @@
 | 项目 | 状态 |
 |---|---|
 | 编译 | ✅ CI run [49164994941](https://github.com/kygowl77/Xiaomi_Kernel_OpenSource/actions/runs/49164994941) 通过，`make` 用时约 14 分钟（4 核 runner） |
-| 源码补丁 | 不需要，`cmi-r-oss` 原样编译通过；日志里的 21 条 warning 全是 Kconfig 和宿主机工具（OpenSSL 3 弃用接口），内核代码本身没有编译警告 |
+| 源码补丁 | `cmi-r-oss` 原样就能编译；`patches/0001` 只为对齐原厂结构体布局（第 5 节）。日志里的 warning 全是 Kconfig 和宿主机工具（OpenSSL 3 弃用接口），内核代码本身没有编译警告 |
 | 本地复现 | 同一个 `ci/build.sh` 在本地编出的 `.config`、`Module.symvers` 与 CI 完全一致 |
 | 内核版本号 | `4.19.113-perf-g7baaea80f0e6`，与原厂一致 |
 | 编译器 | `clang version 10.0.6 for Android NDK`，与原厂一致 |
-| vendor 模块 ABI | ⚠️ `module_layout` 与原厂不同，原厂 `/vendor/lib/modules` 里的模块预计全部无法加载（见第 5 节） |
+| vendor 模块 ABI | ✅ 打 0001 后 `module_layout` 与原厂一致，12416 个导出符号里 12346 个 CRC 一致；剩下 59 个是 UFS、power_supply、背光，原厂布局确实不同（第 5.6 节） |
 | 真机 | 未测试 |
 
 ## 2. 原厂内核信息（来自 `apollo-r-kernel-unpack`，release `android-r-original`）
@@ -44,8 +44,9 @@
 ## 4. 与原厂的已知差异
 
 ### 4.1 配置（每次编译日志里的 `CONFIG DIFF VS STOCK`）
-对齐后还剩 9 项，全是开源包里没有源码的小米私有功能，Kconfig 里根本没有这些选项：
-`KTRACE`、`MIGT`、`MIGT_KGSL`、`MIHW`、`MILLET`、`MIUI_ZRAM_MEMORY_TRACKING`、`MI_RECLAIM`、`PACKAGE_RUNTIME_INFO`、`RTMM`。
+对齐后还剩 7 项，全是开源包里没有源码的小米私有功能，Kconfig 里根本没有这些选项：
+`KTRACE`、`MIGT`、`MIGT_KGSL`、`MILLET`、`MIUI_ZRAM_MEMORY_TRACKING`、`MI_RECLAIM`、`RTMM`。
+（`MIHW`、`PACKAGE_RUNTIME_INFO` 的 Kconfig 项由 `patches/0001` 补上，只用来加结构体字段，没有对应代码。）
 
 ### 4.2 Image 大小（44,285,964 vs 50,587,660 字节）
 代码段一样大（`_etext` 都在 `0xffffff8009600000`），差别全在只读数据段：
@@ -60,29 +61,58 @@
 - 共 12416 个导出符号。抽查 `printk`、`vsnprintf`、`__stack_chk_fail`、`kfree` 和自编译一致，说明提取正确、编译器也对上了。
 - 手上没有原厂 vendor 模块，所以 `ci/check_stock_abi.py` 比较全部导出符号（比 atom 只比较 vendor 模块用到的 556 个更严格）。
 
-### 5.2 结果
+### 5.2 未对齐时的结果（`cmi-r-oss` 原样）
 ```
 match: 4411, CRC mismatch: 7994, missing in build: 11
 module_layout   stock 0xeacc760d  built 0x0e661815  MISMATCH
 ```
-每个模块都引用 `module_layout`，它对不上，`/vendor/lib/modules` 里的模块（kona 上一般是音频 `*_dlkm.ko`、WLAN `qca_cld3_wlan.ko`、`rmnet_*` 等）加载时都会报 `disagrees about version of symbol module_layout`。预计结果：能开机，但 WiFi、声音、移动数据可能不可用。需要真机确认。
+每个模块都引用 `module_layout`，它对不上，`/vendor/lib/modules` 里的模块（kona 上 WiFi 驱动 qcacld 和音频驱动都是 vendor 模块，内核里只有 `CNSS2` 平台部分，没有 audio techpack）加载时都会报 `disagrees about version of symbol module_layout`。
 
-### 5.3 原因定位
-用 `KBUILD_SYMTYPES=1` 编译，得到每个导出符号展开后依赖的类型。CRC 一致的符号用到的类型都可以认为和原厂相同，剩下的类型里找"覆盖所有不一致符号"的最小集合：
-- 7955 / 7982 个不一致的符号都依赖 `struct task_struct` 这一组类型（`thread_info`、`sched_avg`、`ravg`、`sched_entity` 等）。
-- 剩下 27 个依赖 `struct devfreq_dev_status`。
+### 5.3 原因定位（symtypes）
+用 `KBUILD_SYMTYPES=1` 编译，得到每个导出符号展开后依赖的类型。CRC 一致的符号用到的类型都可以认为和原厂相同，剩下的类型里找"覆盖所有不一致符号"的最小集合。第一轮：7955 / 7982 个不一致的符号都依赖 `struct task_struct` 这一组类型。
 
-也就是说，原厂内核的 `task_struct`（以及 devfreq）里有开源包剥离掉的小米私有字段。佐证：
-- `include/linux/sched.h` 里留着 `is_critical_task()` 的声明，但 `task_struct` 里没有 `critical_task` 字段。
-- 原厂导出、开源版没有的 11 个符号里有 `init_task_runtime_info`、`update_task_runtime_info`、`init_package_runtime_info`、`package_runtime_monitor`、`mi_uid_type`，属于 `PACKAGE_RUNTIME_INFO` / `MIGT`。
-- 小米后来的 sm8250 源码（`munch-s-oss` 原始版本，备份在 `HyperLYP/micode_kernel_backup`）里 `task_struct` 有 `ravg.proc_load`、`critical_task`、`struct package_runtime_info pkg`，`user_struct` 也有 `pkg`。
+### 5.4 反汇编对比 `task_struct`
+- 两个内核的代码段完整反汇编（GNU objdump，`-b binary`），56011 个同名函数按指令对齐，比较同一条指令通过 `current`（`mrs xN, sp_el0`）访问的偏移，字段名用自编译内核的 DWARF 对照。
+- 结构体大小直接读分配代码：`fork_init`（`task_struct` 原厂 4032 / 自编译 3776）、`uid_cache_init`（`user_struct` 416 / 136）、`init_new_task_load` 里清零 `ravg` 的长度（112 / 104）、`delayacct_init`（`task_delay_info` 120 / 80）、`input_allocate_device`（`input_dev` 1416 / 1408）、`devfreq_add_device`（`devfreq` 1592 / 1576）。
+- 新字段的内容看原厂独有的小米函数：`init_task_runtime_info` 清零 3 组 `u64[6]`，`migt_monitor_init` 初始化 migt 子结构，`update_task_runtime_info` 写 `task->pkg` 和 `cred->user->pkg`，`game_vip_task` 等读 `pkg.migt.flag` 的位（掩码 0x78 / 0x7c / 0x100 与 munch 的 `enum MIGT_TASK_TYPE` 一致）。
+- 字符串表用 `R_AARCH64_RELATIVE` 重定位还原（原厂 Image 里指针是 0）：`kobject_actions`、`power_supply_attrs`、`power_supply_*_text`。
 
-本地试过把 munch-s-oss（2022-08，4.19.157）的这些字段按原位置加到 `cmi-r-oss`，`module_layout` 仍然对不上。原厂是 2021-10 的版本，私有结构体的内容和 2022 年的不一样，不能直接照搬。
+### 5.5 `patches/0001` 补了什么
 
-### 5.4 后续可选方向
-1. 先刷机看实际情况：能否开机、`dmesg | grep -i "disagrees about version"`、哪些功能不可用。
-2. 还原原厂结构体：参照 atom 第 5.3 节的方法，反汇编原厂 `Image` 确定 `task_struct` 等结构体里各字段的偏移，补齐私有字段，直到 `module_layout` 和 vendor 模块用到的符号 CRC 一致。用 `KBUILD_SYMTYPES` + 单个目标文件可以在几秒内验证一次 CRC。
-3. 拿到 vendor 分区里的模块后，可以像 atom 一样只比较模块真正用到的符号，范围会小很多。
+| 类型 | 原厂多出的内容 | 定义来源 |
+|---|---|---|
+| `struct ravg`（在 `task_struct` 里） | `u64 proc_load`，在 `prev_window_cpu` 后面；之后所有字段后移 8 字节（`pid` 0x618→0x620，`comm` 0x7d0→0x7d8） | elish-r-oss |
+| `task_struct` 末尾、`user_struct`（`uid` 后） | `struct package_runtime_info pkg`，280 字节（task 里在 0xad8–0xbf0） | munch-s-oss 原始版去掉 `edt`、`front/back_runtime`、`millet_freeze_flag` |
+| `struct task_delay_info` | `binder_*`、`mem_sp_*`（+40 字节） | elish / psyche |
+| `struct input_dev` | `touch_events` 指针（`LAST_TOUCH_EVENTS`）及相关类型 | psyche-r-oss |
+| `struct devfreq` | `flag`、`ea_private`（+16 字节） | munch-s-oss 原始版 |
+| `struct mhi_controller` | `need_force_m3`、`force_m3_done` | elish-r-oss |
+| `signal.c` / `input.c` / `page_alloc.c` / `kobject_uevent.c` | 原厂多 include 了 `millet.h` / `rtc.h` / `delayacct.h` / `proc_fs.h, rtc.h` | 只影响 genksyms 能看到哪些类型，不改布局 |
+
+排除的猜测：其他小米源码里有的 `critical_task`、`stune_idx` 原厂这一版都没有（后面字段的偏移只差 8）。
+
+CRC 按成员名、类型和枚举值计算，所以"一致"同时证明了定义一字不差。结果：
+```
+match: 12346, CRC mismatch: 59, missing in build: 11
+module_layout   stock 0xeacc760d  built 0xeacc760d  ok
+```
+`wake_up_process`、`sched_setscheduler`、`__alloc_pages_nodemask`、`input_register_device`、`kobject_uevent_env` 等常用接口都已一致。新增字段全部是零初始化、没有代码使用。
+
+### 5.6 剩下的 59 个：原厂布局确实不同，不能改 CRC
+
+| 类型 | 符号数 | 差异 | 对齐要做什么 |
+|---|---|---|---|
+| `enum power_supply_property` | 20 | 自编译多 4 个属性：`fake_hvdcp3`（第 75 项）、`battery_input_suspend`、`ti_bus_error_status`、`night_charging`，之后的编号全部错位（0–74 号一致） | 删掉这 4 项，要改 `qpnp-smb5.c`、`bq2597x_charger.c`、`cp_qc30.c` 的充电逻辑 |
+| `struct backlight_properties` / `backlight_device` | 10 | 原厂没有 `brightness_clone_backup`、`thermal_brightness_clone_limit`（props 28 / 32 字节），`brightness_clone_store` 不做温控截断；头文件和 apollo-q-oss 的一样 | 删掉这两个字段，要改 `backlight.c` 和 `techpack/display/msm/sde/clone_cooling_device.c` |
+| UFS 内部类型（`ufshcd.h` 等） | 29 | 原厂 UFS 驱动更新（含 FFU），只被内置的 UFS 驱动使用 | 不需要 |
+
+方案 B 原计划在布局对齐后把 CRC 换成原厂值。实际结果是：布局对齐的类型 CRC 已经自然一致，不需要替换；剩下 59 个的布局或枚举编号确实和原厂不同，替换 CRC 会让依赖它们的模块加载后读错字段，所以没有做替换。
+
+还有 11 个原厂导出、源码里没有的函数（`init_task_runtime_info`、`mi_uid_type`、`qpnp_pon_uvlo_get/set`、`check_move_unevictable_pages` 等），vendor 模块如果用到会报 `Unknown symbol`，CRC 无关。
+
+### 5.7 后续
+1. 刷机验证：`dmesg | grep -iE "disagrees about version|Unknown symbol"`，`lsmod`，WiFi、声音、移动数据。
+2. 拿到 `/vendor/lib/modules` 后，只比较模块真正用到的符号，确认是否用到第 5.6 节的 59 个和缺失的 11 个。用到才需要继续对齐。
 
 ## 6. 刷机
 
@@ -98,6 +128,7 @@ cp /path/to/Image kernel            # 只替换 kernel；原厂就是未压缩 I
 ## 7. 本地复现
 
 ```
+for p in patches/*.patch; do git apply "$p"; done
 CLANG_DIR=/path/to/sdclang-10.0.6 GCC_DIR=/path/to/aarch64-linux-android-4.9 ci/build.sh
 python3 ci/compare_config.py out/.config ci/stock.config
 python3 ci/check_stock_abi.py out/Module.symvers ci/stock_export_crcs.txt out/abi_report.txt
@@ -107,4 +138,4 @@ python3 ci/check_stock_abi.py out/Module.symvers ci/stock_export_crcs.txt out/ab
 ## 8. KernelSU 集成前已知的情况
 - 原厂已开 `KALLSYMS_ALL=y`（atom 需要额外打开，这里不用）。
 - `KPROBES` 没开，和 atom 一样走 manual hook。
-- 加 KSU 前后都看 `STOCK KERNEL ABI CHECK`，确认 KSU 改动没有让 CRC 变得更差。
+- 加 KSU 前后都看 `STOCK KERNEL ABI CHECK`，`match` 不能比 12346 少。KSU/SUSFS 动结构体时，新字段和新 `#include` 用 `#ifndef __GENKSYMS__` 包起来（atom 的经验）。
