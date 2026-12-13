@@ -1,0 +1,150 @@
+name: Build apollo kernel (cmi-r-oss, SDClang 10.0.6)
+
+# Redmi K30S Ultra / Mi 10T / Mi 10T Pro (apollo), MIUI Android R.
+# Source files are kept identical to MiCode cmi-r-oss. Source fixes go to
+# patches/*.patch and are applied inside the runner only (none needed yet).
+# Build logic lives in ci/build.sh so it can be run locally the same way.
+#
+# Manual trigger only (Actions -> "Build apollo kernel" -> Run workflow), so
+# pushing a patch does not start a build every time. The Run workflow button
+# only shows for workflows on the repository's default branch.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      # Snapdragon LLVM 10.0.6 for Android NDK. The stock kernel and its
+      # .config both report "clang version 10.0.6 for Android NDK".
+      # Pinned to a commit so a change in the third-party repo cannot
+      # silently change the compiler.
+      SDCLANG_REPO: https://github.com/morosakubek2/clang-snapdragon.git
+      SDCLANG_COMMIT: f697688b93d019b164a45a165319e73ccfaa35ce
+      # AOSP aarch64-linux-android-4.9 (binutils 2.27), GitHub mirror of
+      # platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9.
+      GCC_REPO: https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git
+      GCC_COMMIT: be79a1c2ee1ff7a110b653a682c236979539acd2
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Apply patches/*.patch on top of the pristine source
+        run: |
+          {
+            echo "===== APPLYING PATCHES ====="
+            shopt -s nullglob
+            patches=(patches/*.patch)
+            if [ ${#patches[@]} -eq 0 ]; then
+              echo "(no patches)"
+            fi
+            for p in "${patches[@]}"; do
+              echo "--- $p"
+              git apply --verbose "$p"
+            done
+            echo "===== PATCHES APPLIED ====="
+          } 2>&1 | tee kernel_build.log
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev cpio xz-utils build-essential zip
+          # SDClang 10 is linked against libtinfo.so.5 (libncurses5).
+          sudo apt-get install -y libncurses5 || true
+          if ! ldconfig -p | grep -q 'libtinfo\.so\.5 '; then
+            tinfo6=$(ldconfig -p | awk '/libtinfo\.so\.6 /{print $NF; exit}')
+            sudo ln -sf "$tinfo6" /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+            sudo ldconfig
+          fi
+          df -h / | tee -a kernel_build.log
+
+      - name: Fetch SDClang 10.0.6 (same compiler as the stock kernel)
+        run: |
+          git init -q "$HOME/tc/sdclang"
+          git -C "$HOME/tc/sdclang" fetch -q --depth=1 "$SDCLANG_REPO" "$SDCLANG_COMMIT"
+          git -C "$HOME/tc/sdclang" checkout -q FETCH_HEAD
+          "$HOME/tc/sdclang/bin/clang" --version | tee clang_version.txt
+          grep -q 'clang version 10.0.6 for Android NDK' clang_version.txt
+
+      - name: Fetch AOSP GCC 4.9 (binutils only)
+        run: |
+          git init -q "$HOME/tc/gcc"
+          git -C "$HOME/tc/gcc" fetch -q --depth=1 "$GCC_REPO" "$GCC_COMMIT"
+          git -C "$HOME/tc/gcc" checkout -q FETCH_HEAD
+          "$HOME/tc/gcc/bin/aarch64-linux-android-ld" --version | head -n 1
+
+      - name: Build kernel (vendor/apollo_user_defconfig)
+        id: build
+        continue-on-error: true
+        run: CLANG_DIR="$HOME/tc/sdclang" GCC_DIR="$HOME/tc/gcc" ci/build.sh
+
+      - name: Determine build status
+        id: status
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          if [ "$BUILD_OUTCOME" = "success" ] && [ -f out/arch/arm64/boot/Image ]; then
+            echo "value=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compare with the stock kernel (config, exported symbol CRCs)
+        if: always()
+        run: |
+          python3 ci/compare_config.py out/.config ci/stock.config 2>&1 | tee -a kernel_build.log || true
+          python3 ci/check_stock_abi.py out/Module.symvers ci/stock_export_crcs.txt out/abi_report.txt > abi_check.txt 2>&1 || true
+          cat abi_check.txt >> kernel_build.log
+          {
+            echo "### apollo kernel"
+            if [ -f out/include/config/kernel.release ]; then
+              echo "- kernel.release: \`$(cat out/include/config/kernel.release)\`"
+            fi
+            if [ -f out/arch/arm64/boot/Image ]; then
+              echo "- Image sha256: \`$(sha256sum out/arch/arm64/boot/Image | cut -d' ' -f1)\`"
+            fi
+            echo '```'
+            awk '/^-- (missing|first)/{exit} f || /^stock exports/{f=1; print}' abi_check.txt
+            grep '^RESULT' abi_check.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload kernel Image artifact
+        if: steps.status.outputs.value == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apollo-kernel-image
+          include-hidden-files: true
+          path: |
+            out/arch/arm64/boot/Image
+            out/.config
+            out/Module.symvers
+            out/System.map
+            out/abi_report.txt
+            kernel_build.log
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Publish build log to ci-logs branch
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_STATUS: ${{ steps.status.outputs.value }}
+        run: python3 ci/publish_log.py
+
+      - name: Fail the job if the kernel build failed
+        if: steps.status.outputs.value != 'success'
+        run: |
+          echo "::error::Kernel build failed, see the 'Build kernel' step or ci-logs/latest.log"
+          exit 1
